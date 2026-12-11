@@ -1,0 +1,8 @@
+--algo sac --enc cnn --mode static --utd 1
+--algo dqn --enc cnn --mode static --utd 1
+--algo sac --enc cnn --mode dynamic --utd 1
+--algo dqn --enc cnn --mode dynamic --utd 1
+--algo ppo --enc vit --mode dynamic
+--algo ppo --enc convnext --mode dynamic
+--algo ppo --enc cnn --mode static
+--algo ppo --enc cnn --mode dynamic

@@ -1,0 +1,343 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{mathptmx}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx,float,booktabs,array,tabularx}
+\usepackage[labelfont=bf,font=small]{caption}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+\usepackage{setspace}
+\setstretch{1.25}
+\setlist{itemsep=2pt,topsep=4pt}
+\renewcommand{\arraystretch}{1.25}
+\newcommand{\fig}[3]{\begin{figure}[H]\centering\includegraphics[width=#2\linewidth]{#1}\caption{#3}\end{figure}}
+
+\begin{document}
+
+\begin{titlepage}
+\centering
+\vspace*{\fill}
+{\LARGE\bfseries Vision-to-Action Navigation Without\\[4pt] Explicit Distance Modeling\par}
+\vspace{1.2cm}
+{\large Honours Project - III Report\par}
+\vspace{1.4cm}
+{\Large Dhruv Bansal\par}
+{\large 2023102048\par}
+\vspace{1.4cm}
+{\large December 2026\par}
+\vspace*{\fill}
+\end{titlepage}
+
+\tableofcontents
+\newpage
+
+%=====================================================================
+\section{Introduction}
+
+\subsection{Recap of the Previous Semester}
+Last semester's project asked whether a reinforcement learning (RL) agent could navigate a simulated arena using only raw RGB camera frames, without ever computing a distance at inference time. A Deep Q-Network (DQN) with the Nature-CNN encoder of Mnih et al.\ was trained in a $10\,\text{m}\times10\,\text{m}$ arena with five static cylindrical obstacles. The agent chose among four discrete actions (forward, backward, turn left, turn right), and the reward combined goal progress, a goal bonus, a collision penalty and a time penalty. The report concluded that vision-only navigation is feasible in this setting, and listed several limitations and directions for future work, three of which form this semester's work:
+\begin{itemize}
+\item \textbf{Static obstacles only:} ``Dynamic obstacle avoidance would require temporal feature processing (e.g.\ recurrent networks or frame stacking).''
+\item \textbf{Small action space and algorithm choice:} ``Replace DQN with a continuous actor-critic algorithm (e.g.\ SAC, PPO) for smoother navigation.''
+\item \textbf{Encoder:} ``Replace the CNN with a Vision Transformer (ViT) to leverage global attention.''
+\end{itemize}
+
+\subsection{Motivation for This Semester}
+DQN is a value-based method: it learns $Q(s,a)$ for a small, fixed set of actions and acts greedily. This has three consequences for robot navigation. First, motion is quantised (the agent can only turn by a fixed angle or drive a fixed distance), which makes paths jerky and wastes steps. Second, exploration is undirected ($\varepsilon$-greedy). Third, value over-estimation and the deadly triad (function approximation, bootstrapping and off-policy data) make DQN from pixels notoriously sample-hungry. Proximal Policy Optimization (PPO) and Soft Actor-Critic (SAC) are the two most widely used modern alternatives. Both learn a stochastic policy directly and handle continuous actions natively, and SAC additionally maximises policy entropy for robust exploration.
+
+At the same time, computer vision has moved beyond the 2015-era three-layer CNN. Vision Transformers (ViT) replace convolution with global self-attention over image patches. ConvNeXt ``modernises'' the CNN with design choices borrowed from transformers (patchify stem, large depth-wise kernels, LayerNorm, inverted bottlenecks, GELU). It is an open question whether these encoders help an RL agent that must learn its visual representation from reward alone.
+
+Finally, real environments contain moving agents: people, other robots, vehicles. A single camera frame carries no velocity information, so the agent must infer motion from a short history of frames and still never measure distance explicitly.
+
+\subsection{Problem Statement and Objectives}
+\noindent\textbf{Given:} the same arena as last semester (five static obstacles, goal at $(8,8)$), now also in a variant with three additional \emph{moving} obstacles; an agent whose only sensor is a forward-facing RGB camera.\\
+\textbf{Task:} reach the goal without collision.\\
+\textbf{Constraint:} the policy input is restricted to raw RGB frames. No depth, range, GPS, odometry or obstacle velocities are given to the policy.
+
+\noindent The objectives for this semester are:
+\begin{enumerate}
+\item \textbf{Modify the DQN agent using modern RL methods:} implement PPO and SAC (continuous control) and compare them with DQN under the same environment, encoder and step budget.
+\item \textbf{Replace the CNN with recent computer-vision architectures:} implement a Vision Transformer and a ConvNeXt encoder, and compare them with the Nature-CNN as the visual front-end of the agent.
+\item \textbf{Evaluate with both static and moving obstacles:} train and test every configuration in a static arena and in a dynamic arena with moving obstacles, and analyse how behaviour, failure modes and generalisation change.
+\end{enumerate}
+
+%=====================================================================
+\section{Literature Review}
+
+\subsection{Limitations of Value-Based Deep RL}
+DQN learns an action-value function with a convolutional network, stabilised by experience replay and a target network. Several weaknesses were identified soon after. The $\max$ operator in the Bellman target systematically over-estimates values, which Double DQN corrects by decoupling action selection from evaluation. Rainbow showed that combining Double DQN, multi-step returns, prioritised replay, duelling networks and distributional values gives large gains, and that multi-step returns and prioritisation contribute the most. Even so, DQN remains restricted to discrete actions; continuous steering must be discretised, which the previous report identified as a cause of inefficient paths.
+
+\subsection{Policy-Gradient Methods: PPO}
+Policy-gradient methods optimise a parametric policy $\pi_\theta(a|s)$ directly. PPO constrains each update with a clipped surrogate objective so that the new policy cannot move far from the data-collecting policy, giving trust-region-like stability with first-order optimisation. Combined with Generalised Advantage Estimation (GAE), PPO has become the default on-policy algorithm. In visual navigation specifically, DD-PPO trained PointGoal navigation agents in Habitat at massive scale and reached near-perfect success, showing that PPO scales well to pixel-based navigation. Andrychowicz et al.\ showed that PPO's performance depends heavily on implementation details such as advantage normalisation, observation handling and the initial policy standard deviation.
+
+\subsection{Maximum-Entropy Off-Policy RL: SAC}
+SAC augments the RL objective with the policy entropy, $J(\pi)=\sum_t\mathbb{E}[r_t+\alpha\mathcal{H}(\pi(\cdot|s_t))]$, and learns it off-policy with twin Q-networks (as in TD3) and a tanh-squashed Gaussian actor. The temperature $\alpha$ can be tuned automatically to keep the entropy near a target. SAC is generally far more sample-efficient than PPO on state-based control. From pixels, however, the critic must also learn the visual representation, and early pixel-based SAC was unstable. Two fixes made it competitive: letting only the critic's gradients shape the encoder (the actor sees detached features), and random-shift image augmentation, as in RAD and DrQ. A discrete-action variant also exists.
+
+\subsection{Modern Visual Encoders: ViT and ConvNeXt}
+The Vision Transformer splits an image into fixed-size patches, linearly embeds them, adds positional embeddings and processes the tokens with multi-head self-attention. Every token can attend to every other token from the first layer onwards, so the receptive field is global; the price is weak inductive bias (no built-in locality or translation equivariance), which makes ViTs data-hungry. ConvNeXt revisited the ResNet design with transformer-era choices: a non-overlapping ``patchify'' stem, $7\times7$ depth-wise convolutions, inverted bottlenecks, LayerNorm instead of BatchNorm, GELU activations and fewer normalisation layers. With these changes a pure CNN matched Swin Transformers on ImageNet while keeping convolutional inductive biases.
+
+\subsection{Modern Encoders in RL from Pixels}
+Whether these advances transfer to RL is less clear. Tao et al.\ compared ViT encoders, trained with several self-supervised auxiliary losses, against a CNN trained with RAD on continuous-control tasks, and found that the CNN still generally performed better; ViTs only became competitive with auxiliary self-supervised objectives. Hansen et al.\ similarly found that a well-tuned learning-from-scratch CNN baseline with augmentation is competitive with large frozen pre-trained visual representations. Pre-trained foundation encoders (e.g.\ DINOv2, VC-1) are an alternative route, but they need external weights and substantial compute at inference. In summary, the literature suggests that in small-data RL, inductive bias matters at least as much as architectural modernity, a hypothesis we test directly.
+
+\subsection{Navigation Among Moving Obstacles}
+Classical approaches to dynamic obstacles rely on explicit geometry: velocity obstacles and ORCA compute the set of velocities that would lead to a collision given the positions and velocities of other agents. Learning-based methods such as CADRL and GA3C-CADRL learn collision-avoidance policies with deep RL but still assume access to other agents' positions and velocities. DRL-VO combines learned perception of pedestrians with a velocity-obstacle reward. In all of these, obstacle state is measured or estimated explicitly. Partially observable settings are usually handled with recurrence (DRQN) or, more simply, with frame stacking as in the original DQN, which lets a feed-forward encoder infer motion from temporal differences.
+
+\subsection{Gap Analysis}
+Existing comparisons of PPO, SAC and DQN are mostly on Atari or continuous-control benchmarks, and existing comparisons of ViT and CNN encoders in RL are mostly on DeepMind Control. Dynamic-obstacle navigation work almost always gives the agent explicit obstacle positions or velocities. We found no small, reproducible study that jointly varies (i) the RL algorithm, (ii) the visual encoder and (iii) static versus moving obstacles, under the strict constraint that the policy sees only RGB frames. This semester's project provides such a study, on a CPU-only compute budget.
+
+%=====================================================================
+\section{Theoretical Framework}
+
+\subsection{Extended Problem Formulation}
+With moving obstacles a single image no longer determines the state: two identical frames can correspond to an obstacle approaching or receding. The problem is therefore a partially observable MDP (POMDP). We approximate the Markov state with a stack of the last $k=3$ frames,
+\[
+o_t=\big[x_{t-2},\,x_{t-1},\,x_t\big]\in\{0,\dots,255\}^{9\times64\times64},
+\]
+where $x_t$ is the $64\times64$ RGB camera image at step $t$. Frame stacking is used in both arenas so that the static and dynamic results are directly comparable. Temporal differences between stacked frames ($x_t-x_{t-2}$) expose motion: a moving obstacle produces a displaced silhouette, while looming (expansion over time) signals approach. Neither requires an explicit distance.
+
+Two action spaces are used:
+\begin{itemize}
+\item \textbf{Discrete (DQN):} $\mathcal{A}=\{\text{forward }0.25\,\text{m},\ \text{backward }0.25\,\text{m},\ \text{turn left }22.5^\circ,\ \text{turn right }22.5^\circ\}$, as last semester.
+\item \textbf{Continuous (PPO, SAC):} $a=(a_v,a_\omega)\in[-1,1]^2$, mapped to a forward displacement $v=0.075+0.175\,a_v\in[-0.10,0.25]$ m and a heading change $\Delta\theta=22.5^\circ\cdot a_\omega$ per step. The agent can now turn and drive simultaneously, by any amount within these limits.
+\end{itemize}
+The per-step limits are identical in both spaces (maximum $0.25$ m forward and $22.5^\circ$ of turn), so neither action space can move faster than the other.
+
+\subsection{Reward and Penalty Design}
+The reward keeps last semester's four components:
+\[
+R(s_t,a_t,s_{t+1}) = \underbrace{2.0\,\big(d_t-d_{t+1}\big)}_{\text{progress}} + \underbrace{20\cdot\mathbb{1}[\text{goal}]}_{\text{goal bonus}} - \underbrace{10\cdot\mathbb{1}[\text{collision}]}_{\text{collision}} - \underbrace{0.05}_{\text{time}}.
+\]
+One deliberate change was made: \textbf{a collision now terminates the episode}. With moving obstacles a non-terminal collision would let the agent ``push through'' obstacles, and a terminal collision gives a clean definition of the success, collision and timeout rates. Because termination removes all future time penalties, the collision penalty was raised from $-5$ to $-10$. Ending an episode by crashing is then never cheaper than timing out ($200\times-0.05=-10$), which removes an incentive to ``crash early.''
+
+As before, $d_t$ (the ground-truth distance to the goal) is used only to compute the reward in simulation. It is never an input to the policy or value network.
+
+\subsection{Baseline: DQN (with Standard Improvements)}
+DQN minimises the temporal-difference error between $Q_\theta(s,a)$ and a bootstrapped target. To give DQN a fair chance against the modern methods, the baseline was strengthened with three well-established components:
+\begin{itemize}
+\item \textbf{Double DQN}: the online network selects the next action and the target network evaluates it, reducing over-estimation.
+\item \textbf{$n$-step returns} ($n=3$): $y_t=\sum_{i=0}^{n-1}\gamma^i r_{t+i}+\gamma^n Q_{\theta^-}\big(s_{t+n},\arg\max_{a'}Q_\theta(s_{t+n},a')\big)$, which propagates reward faster.
+\item \textbf{Random-shift augmentation} (DrQ): each sampled observation is padded by 4 pixels and randomly cropped back to $64\times64$, which regularises the encoder.
+\end{itemize}
+The loss is the Huber loss on $y_t-Q_\theta(s_t,a_t)$. Exploration is $\varepsilon$-greedy with $\varepsilon$ decayed linearly from 1.0 to 0.05 over the first 30\% of training.
+
+\subsection{Proximal Policy Optimization (PPO)}
+PPO learns a Gaussian policy $\pi_\theta(a|s)=\mathcal{N}(\mu_\theta(s),\operatorname{diag}\sigma^2)$, with a learned state-independent $\sigma$, and a value function $V_\phi(s)$ that shares the visual encoder. Advantages are estimated with GAE:
+\[
+\hat A_t=\sum_{l\ge0}(\gamma\lambda)^l\delta_{t+l},\qquad \delta_t=r_t+\gamma V_\phi(s_{t+1})-V_\phi(s_t).
+\]
+The policy maximises the clipped surrogate objective
+\[
+L^{\text{CLIP}}(\theta)=\mathbb{E}_t\Big[\min\big(\rho_t(\theta)\hat A_t,\ \operatorname{clip}(\rho_t(\theta),1-\epsilon,1+\epsilon)\hat A_t\big)\Big],\qquad \rho_t=\frac{\pi_\theta(a_t|s_t)}{\pi_{\theta_\text{old}}(a_t|s_t)},
+\]
+jointly with a value loss and a small entropy bonus: $L=-L^{\text{CLIP}}+c_v\,(V_\phi-\hat R)^2-c_e\,\mathcal{H}[\pi_\theta]$. The clip stops destructive updates, which matters here because the encoder and both heads share parameters. When an episode is cut off by the 200-step time limit (rather than ending by goal or collision), the value of the final observation is bootstrapped, so a timeout is not mistaken for a true terminal state.
+
+\subsection{Soft Actor-Critic (SAC)}
+SAC learns two critics $Q_{\psi_1},Q_{\psi_2}$ and a tanh-squashed Gaussian actor. The soft Bellman target is
+\[
+y=r+\gamma(1-d)\Big(\min_{j=1,2}Q_{\bar\psi_j}(s',\tilde a')-\alpha\log\pi(\tilde a'|s')\Big),\qquad \tilde a'\sim\pi(\cdot|s').
+\]
+The actor minimises $\mathbb{E}\big[\alpha\log\pi(\tilde a|s)-\min_j Q_{\psi_j}(s,\tilde a)\big]$, and $\alpha$ is tuned automatically towards a target entropy of $-|\mathcal{A}|=-2$. Following SAC-AE/DrQ practice, the encoder belongs to the critic: only the critic loss updates it, and the actor receives detached features. Random-shift augmentation is applied as for DQN. The entropy term keeps exploration going, and the continuous actions allow smooth steering.
+
+\subsection{Visual Encoders}
+All encoders map the $9\times64\times64$ observation to a 256-dimensional feature vector $f_t$, followed by algorithm-specific MLP heads (hidden width 256). Figure~\ref{fig:arch} summarises them.
+\begin{itemize}
+\item \textbf{Nature-CNN} (last semester): three convolutions ($8\times8$/4, $4\times4$/2, $3\times3$/1; 32-64-64 channels), flatten, FC-256. Strong locality bias and small receptive fields.
+\item \textbf{Vision Transformer:} $8\times8$ patches give 64 tokens, which are linearly embedded to dimension 96 and combined with a learned [CLS] token and positional embeddings. They pass through 2 pre-norm transformer blocks (4-head self-attention, MLP ratio 2), and the [CLS] output feeds FC-256. Every patch attends to every other patch from the first layer.
+\item \textbf{ConvNeXt:} $4\times4$/4 patchify stem, then three stages ($16\times16\times32\to8\times8\times64\to4\times4\times128$), each with a ConvNeXt block ($7\times7$ depth-wise convolution, LayerNorm, $1\times1$ expansion $\times4$, GELU, $1\times1$ projection, layer-scale residual) and LayerNorm + $2\times2$ strided downsampling between stages. Unlike ImageNet ConvNeXt, we keep the final $4\times4$ spatial map and flatten it rather than global-average-pooling it, because the \emph{position} of an obstacle in the image (left, centre or right) is what determines the steering decision.
+\end{itemize}
+The ViT and ConvNeXt were scaled down from their ImageNet sizes so that they fit the CPU budget. Their parameter counts are within about 2$\times$ of the Nature-CNN's (Table~\ref{tab:enc}).
+
+%=====================================================================
+\section{Experimental Setup and Implementation}
+
+\subsection{Simulation Environment}
+To run all training configurations on a two-core CPU, the PyBullet camera pipeline used last semester was replaced by a purpose-built, vectorised ray-casting simulator written in NumPy. It renders a true first-person perspective view, which makes the visual proximity cues identified last semester explicit: obstacles \emph{loom} (grow) as they approach, and the floor checkerboard produces a texture gradient. The arena geometry is identical to last semester's:
+\begin{itemize}
+\item \textbf{Arena:} $10\,\text{m}\times10\,\text{m}$, bounded by striped walls (1.2 m high), with a 1 m checkerboard floor and mild distance fog.
+\item \textbf{Static obstacles:} 5 dark-grey cylinders, radius 0.5 m and height 1.0 m, at $(4,4),(6,3),(3,7),(7,6.5),(5,5.5)$.
+\item \textbf{Goal:} a 0.6 m-radius zone at $(8,8)$, rendered as a 1.6 m green cylinder that does not block movement. It is taller than the obstacles, so its top can be seen above them.
+\item \textbf{Agent:} radius 0.25 m; start position uniform in $[1,3]^2$; initial heading uniform in $[0^\circ,90^\circ]$; camera at 0.35 m height with a $90^\circ$ horizontal field of view.
+\end{itemize}
+The simulator renders about 1{,}500 frames per second on one core, so neural-network updates, not rendering, dominate training time.
+
+\subsection{Static and Dynamic Scenarios}
+\textbf{Static arena:} exactly the five obstacles above.\\
+\textbf{Dynamic arena:} the five static obstacles plus three moving cylinders (radius 0.4 m, rendered orange). Each episode they spawn at random positions (at least 2 m from the agent and 1.2 m from the goal), with a random heading and a speed drawn uniformly from 0.06--0.10 m per step (24--40\% of the agent's top speed). They move in straight lines and reflect elastically off the walls and the static obstacles. Their positions and velocities are never given to the agent.
+
+\fig{../figs/arenas.png}{0.98}{Top-down view of the two scenarios. The dashed lines show the agent's $90^\circ$ camera field of view. In the dynamic arena the three orange obstacles move (arrows show velocity, scaled $\times12$) and are re-randomised every episode.}
+
+\fig{../figs/camera_frames.png}{0.98}{What the agent sees: $64\times64$ first-person RGB frames at five poses. Obstacles loom as they get closer, the moving obstacle is orange, and the tall green goal beacon is distinctive. No depth channel is provided.}
+
+\fig{../figs/frame_stack.png}{0.88}{Why frame stacking is needed for moving obstacles. Three consecutive frames (the obstacle's motion is exaggerated for visibility) and their absolute difference: the moving obstacle's displacement is directly visible in the stacked input, while static structure cancels out.}
+
+\subsection{Agent Configuration}
+\begin{table}[H]\centering\small
+\begin{tabular}{lll}\toprule
+\textbf{Parameter} & \textbf{Value} & \textbf{Change from last semester}\\\midrule
+Observation & 3 stacked $64\times64$ RGB frames ($9\times64\times64$) & frame stacking added\\
+Camera & first-person, FOV $90^\circ$, height 0.35 m & ---\\
+Action space (DQN) & 4 discrete: $\pm0.25$ m, $\pm22.5^\circ$ & ---\\
+Action space (PPO, SAC) & continuous $(v,\Delta\theta)\in[-0.10,0.25]\,\text{m}\times[-22.5^\circ,22.5^\circ]$ & new\\
+Episode limit & 200 steps & ---\\
+Collision & agent radius 0.25 m; episode terminates & now terminal\\
+Reward & progress $2.0$/m, goal $+20$, collision $-10$, time $-0.05$ & collision $-5\to-10$\\
+Parallel environments & 8 & new\\\bottomrule
+\end{tabular}
+\caption{Agent and environment configuration.}
+\end{table}
+
+\subsection{Network Architectures}
+\fig{../figs/architectures.png}{1.0}{The three visual encoders compared. Each maps the stacked frames to a 256-d feature vector, which feeds the DQN, PPO or SAC heads.\label{fig:arch}}
+
+\subsection{Experiment Design}
+Two studies share one run (PPO with the Nature-CNN in the dynamic arena), giving 8 training runs in total:
+\begin{itemize}
+\item \textbf{Algorithm study (Objective 1):} DQN, PPO and SAC, all with the Nature-CNN encoder, in the static and dynamic arenas (6 runs).
+\item \textbf{Encoder study (Objective 2):} Nature-CNN, ViT and ConvNeXt, all trained with PPO, in the dynamic arena, the harder of the two (3 runs, 1 shared with the algorithm study).
+\end{itemize}
+PPO was chosen for the encoder study because it is the cheapest algorithm per environment step. Off-policy runs with the larger encoders would have needed several CPU-hours each, which did not fit the compute budget.
+
+\subsection{Training Procedure}
+All runs use the same budget of \textbf{100{,}000 environment steps} (8 parallel environments $\times$ 12{,}500 steps), discount $\gamma=0.99$, the Adam optimiser and seed 0. Each run used a single CPU thread, with two runs in parallel. The algorithm-specific settings are given in Table~\ref{tab:hp}.
+
+\begin{table}[H]\centering\small
+\begin{tabular}{p{4.2cm}p{3.4cm}p{3.4cm}p{3.4cm}}\toprule
+ & \textbf{DQN} & \textbf{PPO} & \textbf{SAC}\\\midrule
+Policy / actions & greedy over 4 discrete & Gaussian, continuous & tanh-Gaussian, continuous\\
+Learning rate & $3\times10^{-4}$ & $3\times10^{-4}$ & $3\times10^{-4}$ (actor, critic, $\alpha$)\\
+Data & replay, 20{,}000 & on-policy rollout $8\times256$ & replay, 20{,}000\\
+Batch size & 64 & 256 (4 epochs/rollout) & 64\\
+Updates & 1 per env.\ step (of 8 envs) & 32 per rollout & 1 critic per env.\ step; actor every 2\\
+Target network & hard copy every 500 updates & --- & Polyak $\tau=0.01$ (enc.\ 0.05)\\
+Exploration & $\varepsilon$: $1.0\to0.05$ over 30k steps & entropy coef.\ 0.003, $\sigma_0=e^{-0.5}$ & auto-$\alpha$, target $\mathcal{H}=-2$, 1k random steps\\
+Algorithm specifics & Double DQN, 3-step, Huber, grad-clip 10 & clip $\epsilon=0.2$, GAE $\lambda=0.95$, $c_v=0.5$, grad-clip 0.5 & twin $Q$, detached actor features\\
+Augmentation & random shift $\pm4$ px & none & random shift $\pm4$ px\\\bottomrule
+\end{tabular}
+\caption{Training hyperparameters (shared: $\gamma=0.99$, 100k environment steps, 8 environments).\label{tab:hp}}
+\end{table}
+
+\noindent Each training iteration: (1) the 8 environments each take one action from the current policy; (2) frames are rendered and pushed onto each environment's frame stack; (3) transitions are stored (replay buffer for DQN/SAC, rollout buffer for PPO); (4) gradient updates are performed as in Table~\ref{tab:hp}; (5) finished environments are reset automatically and their episode statistics (return, length, success, collision, timeout) are logged.
+
+\subsection{Evaluation Protocol}
+After training, each agent is evaluated \textbf{deterministically} (greedy $\arg\max Q$ for DQN, the mean action $\mu_\theta(s)$ for PPO and SAC) on \textbf{200 episodes} from a held-out random seed. We report the success rate (goal reached), the collision rate (split into wall, static-obstacle and moving-obstacle collisions), the timeout rate, the mean return and the mean number of steps of successful episodes. Every agent is additionally \emph{cross-evaluated} in the other arena (static-trained agents tested with moving obstacles, and vice versa) to measure generalisation.
+
+\subsection{Implementation Stack}
+\begin{itemize}
+\item \textbf{Simulator:} custom vectorised ray-casting renderer and kinematics (NumPy 2.x)
+\item \textbf{Neural networks and RL algorithms:} PyTorch 2.x, all three algorithms and encoders implemented from scratch
+\item \textbf{Visualisation:} Matplotlib
+\item \textbf{Python:} 3.13; \textbf{Hardware:} 2-core CPU, no GPU
+\end{itemize}
+
+%=====================================================================
+\section{Results and Analysis}
+Unless stated otherwise, all final numbers come from the deterministic 200-episode evaluation described in Section 4. The training curves show the (stochastic) training episodes, averaged in bins of 5{,}000 steps.
+
+\subsection{Learning Curves: DQN vs PPO vs SAC}
+\fig{../figs/algo_success.png}{1.0}{Training success rate for the three algorithms (Nature-CNN encoder) in the static arena (left) and the dynamic arena (right). Faint lines show raw 5k-step bins; bold lines a 3-bin moving average.}
+In the \textbf{static arena} the strengthened DQN learns fastest: it passes 50\% success at about 40k steps and plateaus near 90\% by 70k. SAC and PPO both stay at zero for the first 60k steps and then rise sharply. SAC reaches about 75\% (training) by 85k steps, and PPO is still improving at 100k. In the \textbf{dynamic arena} every algorithm needs about 40k steps before its first successes, and all plateau far lower: DQN at about 60\%, SAC at about 50\% and PPO at about 30\% (training success).
+
+\fig{../figs/algo_collision_length.png}{0.95}{Collision rate (top) and episode length (bottom) during training. Episodes get longer first, as the agent learns to avoid crashing, and then shorter, as it learns to reach the goal quickly.}
+
+\subsection{Agent Trajectories}
+\fig{../figs/trajectories.png}{1.0}{Evaluation trajectories (first four evaluation episodes) for each algorithm and arena. Green: reached the goal; orange: collision ($\times$ marks the crash point). Dotted orange lines show the moving obstacles' paths during the first episode.}
+In the static arena all three agents learned the same route: up the left-hand corridor between $(4,4)$ and $(3,7)$, then right along $y\approx8$ to the goal. DQN's path is a polyline made of $22.5^\circ$ turns and straight segments, while PPO's and SAC's paths are smooth curves. In the dynamic arena the agents still head for the same corridor, but they crash when a moving obstacle crosses it. One DQN episode shows a genuine detour: the agent swings out around the right-hand side, past $x=9$, to reach the goal.
+
+\subsection{Action Smoothness}
+\fig{../figs/actions.png}{0.95}{Left: distribution of heading change per step during evaluation (static arena). Right: mean absolute change in steering between consecutive steps, a measure of steering jerk.}
+The continuous action space changes the \emph{style} of control, not just the path shape. PPO steers almost continuously and very smoothly (mean steering jerk $0.7^\circ$/step). DQN can only turn by exactly $\pm22.5^\circ$ or not at all ($4.2^\circ$/step). Unexpectedly, SAC is the \emph{least} smooth ($15.0^\circ$/step): its deterministic policy saturates the tanh and switches between hard-left and hard-right (``bang-bang'' control). This is a known side effect of maximum-entropy training with a $\tanh$-squashed policy and no smoothness penalty. Continuous actions only guarantee smoothness if smoothness is also rewarded or regularised.
+
+\subsection{Encoder Comparison (PPO, Moving Obstacles)}
+\fig{../figs/enc_success.png}{0.62}{Training success rate of PPO with the three encoders in the dynamic arena.}
+\begin{table}[H]\centering\small
+\begin{tabular}{lccccc}\toprule
+\textbf{Encoder} & \textbf{Parameters} & \textbf{Latency (ms/frame)} & \textbf{Train time (s)} & \textbf{Success} & \textbf{Collision / Timeout}\\\midrule
+Nature-CNN & 351k & 0.34 & 325 & \textbf{26.5\%} & 70\% / 4\%\\
+ViT & 236k & 0.87 & 923 & 0.5\% & 38\% / 62\%\\
+ConvNeXt & 756k & 0.97 & 741 & 0.0\% & 32\% / 69\%\\\bottomrule
+\end{tabular}
+\caption{Encoder comparison (PPO, dynamic arena, 100k steps, 200 evaluation episodes). Latency is the single-frame forward pass on one CPU thread.\label{tab:enc}}
+\end{table}
+With the same budget, neither modern encoder learned to reach the goal. Both learned only to \emph{survive}: their collision rates are lower than the CNN's, but most of their episodes time out. The ViT and ConvNeXt are also about 2.5--3$\times$ slower per frame on CPU. This matches the literature. Learned from scratch with only a reward signal, ViTs lack the locality bias that lets a small CNN learn quickly. ConvNeXt's LayerNorm, layer-scale and depth-wise design are tuned for large supervised datasets and long schedules, not for 100k noisy RL samples. A fair conclusion is \emph{not} that these architectures are worse in general, but that they are less sample-efficient here and would need longer training, auxiliary self-supervised losses or pre-trained weights to pay off.
+
+\subsection{What the Encoders Look At}
+\fig{../figs/attention_saliency.png}{0.85}{Top: four camera inputs from the dynamic arena. Rows 2--3: gradient saliency $|\partial V/\partial x|$ of the value function for the Nature-CNN and ConvNeXt agents. Row 4: last-layer [CLS] attention of the ViT agent.}
+The Nature-CNN's saliency concentrates on the horizon band and on obstacle bases, which is where looming and lateral position are most informative. The ConvNeXt's saliency is spread across the whole frame, including the floor, which suggests that it has not yet isolated the relevant cues. The ViT's [CLS] token attends to a few patches at obstacle edges and silhouettes, which shows that global attention does find object boundaries, but this has not yet turned into a working policy.
+
+\subsection{Learned Value Landscape}
+\fig{../figs/value_heatmap.png}{0.95}{Value $V(s)$ of the PPO-CNN agents at every position in the arena, with the agent facing the goal. White squares are positions inside obstacles. Right: one fixed snapshot of moving-obstacle positions.}
+As with last semester's Q-value heatmap, the static agent's value is high along the route it uses and near the goal, and low just ``behind'' obstacles, where the goal is occluded and a collision is likely. The dynamic agent's map is much flatter and more pessimistic: apart from a high-value ring around the goal, most of the arena has low value, reflecting the risk that a moving obstacle could appear anywhere.
+
+\subsection{Static vs Moving Obstacles}
+\begin{table}[H]\centering\small
+\begin{tabular}{llcccccc}\toprule
+ & & \textbf{Success} & \textbf{Collision} & \multicolumn{2}{c}{\textbf{Collision type}} & \textbf{Timeout} & \textbf{Steps to goal}\\
+\textbf{Arena} & \textbf{Agent} & & & static & moving & & \\\midrule
+Static & DQN & \textbf{93\%} & 2\% & 2\% & --- & 5\% & 40.4\\
+ & PPO & 50\% & 20\% & 20\% & --- & 30\% & 59.1\\
+ & SAC & 91\% & \textbf{0\%} & 0\% & --- & 9\% & \textbf{36.8}\\\midrule
+Dynamic & DQN & \textbf{37\%} & 42\% & 16\% & 26\% & 21\% & 81.4\\
+ & PPO & 26.5\% & 70\% & 54\% & 16\% & 4\% & 72.1\\
+ & SAC & 26.5\% & \textbf{33\%} & 12.5\% & 20\% & 41\% & \textbf{48.2}\\\bottomrule
+\end{tabular}
+\caption{Deterministic evaluation (200 episodes, Nature-CNN encoder, 100k training steps). No wall collisions occurred.\label{tab:main}}
+\end{table}
+Adding three moving obstacles cuts success by a factor of 1.9--3.4. For DQN and SAC, most of the new collisions are with the moving obstacles themselves. SAC remains the most cautious: it has the lowest collision rate and the shortest successful paths, but it times out more often. PPO's dynamic agent still crashes mostly into \emph{static} obstacles (54\%), a sign that it is simply less trained.
+
+\begin{table}[H]\centering\small
+\begin{tabular}{lcccc}\toprule
+\textbf{Agent} & \textbf{Static-trained, tested static} & \textbf{Static-trained, tested dynamic} & \textbf{Dynamic-trained, tested dynamic} & \textbf{Dynamic-trained, tested static}\\\midrule
+DQN & 93\% & 68\% & 37\% & 19\%\\
+PPO & 50\% & 35.5\% & 26.5\% & 29.5\%\\
+SAC & 91\% & 52\% & 26.5\% & 20\%\\\bottomrule
+\end{tabular}
+\caption{Cross-arena evaluation: success rates when agents are tested in the arena they were not trained in.\label{tab:cross}}
+\end{table}
+A surprising result is that, at this budget, the \emph{static-trained} agents succeed more often among moving obstacles (52--68\%) than the agents trained \emph{with} moving obstacles (26.5--37\%). The dynamic-trained agents are not better at dodging. They are simply less trained, because the extra early collisions slow down learning of the basic route. This points to a curriculum (learn the route with static obstacles first, then add motion) as the most promising way to train for dynamic scenes.
+
+\subsection{Summary of Quantitative Results}
+\begin{itemize}
+\item \textbf{Algorithms (static):} DQN 93\% and SAC 91\% success; PPO 50\%. SAC has zero collisions and the shortest paths.
+\item \textbf{Algorithms (moving obstacles):} DQN 37\%, SAC 26.5\%, PPO 26.5\%; SAC has the fewest collisions (33\%).
+\item \textbf{Encoders (PPO, moving obstacles):} Nature-CNN 26.5\%, ViT 0.5\%, ConvNeXt 0\%, with the modern encoders 2.5--3$\times$ slower per frame.
+\item \textbf{Smoothness:} PPO is smoothest (0.7$^\circ$/step); SAC is jerky (15$^\circ$/step) despite continuous actions.
+\end{itemize}
+
+%=====================================================================
+\section{Conclusion}
+
+\subsection{Did PPO and SAC Improve on DQN?}
+Partly. SAC matched DQN's success rate in the static arena (91\% vs 93\%) with \emph{no} collisions and slightly shorter paths, and it had the fewest collisions among moving obstacles. PPO produced the smoothest motion but was the least sample-efficient: at 100k steps it was still learning, which is consistent with on-policy methods usually needing millions of steps. The strengthened DQN (Double DQN, 3-step returns, augmentation) remained a strong baseline. Note that the numbers in this report are not directly comparable with last semester's 78\%, because the simulator, camera, collision rule and training budget all changed.
+
+\subsection{Did Modern Vision Encoders Help?}
+Not at this scale. Trained from scratch with PPO for 100k steps, the ViT and ConvNeXt learned to avoid obstacles but not to reach the goal, while the simple Nature-CNN reached 26.5\%. They also cost 2.5--3$\times$ more computation per frame. In low-data RL, the CNN's locality bias outweighed the architectural improvements, as Tao et al.\ also found.
+
+\subsection{Moving Obstacles}
+Frame stacking let all agents learn some avoidance of moving obstacles from pixels alone, without any distance, velocity or position input, but performance dropped sharply (to 26.5--37\%). Cross-evaluation suggests that the bottleneck is training efficiency rather than perception, and that a static-to-dynamic curriculum is a promising fix.
+
+\subsection{Limitations}\label{sec:limits}
+\begin{itemize}
+\item \textbf{Compute:} 100k steps, one seed per configuration, CPU only. The results show trends rather than statistically robust rankings.
+\item \textbf{Encoder study with PPO only:} PPO was the slowest learner, so the encoder comparison mostly measures early learning.
+\item \textbf{Simple simulator:} a ray-cast arena without lighting variation or texture diversity; obstacles move in straight lines.
+\end{itemize}
+
+\subsection{Future Work}
+\begin{enumerate}
+\item Train longer and over several seeds, and repeat the encoder study with SAC and DQN.
+\item Use pre-trained or self-supervised encoders (e.g.\ DINOv2) so that ViT-style models do not have to learn vision from reward alone.
+\item Use a curriculum from static to dynamic obstacles, and recurrent or temporal-attention policies instead of a fixed 3-frame stack.
+\item Add an action-smoothness penalty for SAC, and transfer the policies to a real robot (sim-to-real).
+\end{enumerate}
+
+\subsection{Result}
+This semester extended the vision-only navigation agent along all three objectives: (1) PPO and SAC were implemented alongside a strengthened DQN, with continuous control; (2) the CNN was replaced with a Vision Transformer and a ConvNeXt; and (3) every configuration was evaluated with static and with moving obstacles. With raw RGB input only, the agents reached up to 93\% success with static obstacles and up to 37\% with moving obstacles. SAC gave the safest behaviour, PPO the smoothest, and the classic CNN was still the most effective encoder at this data scale.
+
+%=====================================================================
+\section{Codebase}
+The complete code (simulator, the three algorithms, the three encoders, evaluation and plotting scripts) is submitted with this report. \textit{[Add repository link here.]}
+
+
+\end{document}
